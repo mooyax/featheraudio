@@ -379,6 +379,13 @@ pub unsafe extern "C" fn fa_set_master_volume(a: *const FaAudio, volume: f32) {
     }
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn fa_fade_master_volume(a: *const FaAudio, to: f32, seconds: f32) {
+    if let Some(a) = audio(a) {
+        a.audio.fade_master_volume(to, seconds);
+    }
+}
+
 // ---------- buses ----------
 
 #[no_mangle]

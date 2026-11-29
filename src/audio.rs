@@ -472,6 +472,12 @@ impl Audio {
         self.send(Command::MasterVolume(volume));
     }
 
+    /// Fades the master volume to `to` over `seconds` (for example to silence before the
+    /// output is paused or stopped: cutting off a sound is heard as a pop).
+    pub fn fade_master_volume(&self, to: f32, seconds: f32) {
+        self.send(Command::MasterFade(to, seconds));
+    }
+
     pub fn stop_all(&self) {
         self.send(Command::StopAll);
     }

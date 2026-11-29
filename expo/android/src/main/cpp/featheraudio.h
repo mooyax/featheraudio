@@ -129,6 +129,9 @@ void fa_set_max_voices(const FaAudio *audio, uint32_t n);
 void fa_set_limiter(const FaAudio *audio, int32_t on);
 void fa_stop_all(const FaAudio *audio);
 void fa_set_master_volume(const FaAudio *audio, float volume);
+/* fades the master volume to `to` over `seconds` (to silence before pausing or stopping
+   the output: a sound cut off is heard as a pop) */
+void fa_fade_master_volume(const FaAudio *audio, float to, float seconds);
 
 /* ---------- buses ---------- */
 

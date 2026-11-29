@@ -101,6 +101,9 @@ Android keeps assets as resources named without their extension: two assets that
 
 ## Notes
 
-- The audio session (iOS) and audio focus (Android) are left to the app, so featheraudio can share the output with other audio modules (expo-audio and the like).
+- iOS audio session: `init` sets the category, `ambient` by default (mixes with other apps' music and follows the silent switch, which is what most games want). It sets it again when the app comes back to the foreground and after an interruption (a call, Siri), because ad SDKs and video players often change it. After showing an ad, call `FA.setAudioSession()` to be sure. `init({ audioSession: "playback" })` keeps playing with the silent switch on; `"none"` leaves the session to the app.
+- Background: the sound fades out (0.1 s) before the output pauses, and fades back in (0.25 s) when the app returns, so there is no pop. On Android the AudioTrack and the render thread pause too, so no battery goes on silence. `init({ pauseInBackground: false })` turns this off. The fade uses the master volume: `setMasterVolume` called while away takes effect on return. `shutdown` also fades out briefly first.
+- Audio focus (Android) is left to the app.
+- `FA.setLimiter(false)` turns off the master limiter (on by default).
 - All calls are synchronous and cheap: they only queue a command for the audio thread.
 - Handles and source ids are plain numbers. Effect targets are a handle, or `FA.bus(n)` for a bus.

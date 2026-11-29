@@ -771,3 +771,18 @@ mod limiter {
         assert_eq!(&with[d..], &without[..without.len() - d]);
     }
 }
+
+#[test]
+fn master_volume_fades() {
+    let (a, mut m) = manual(RATE);
+    a.play_with(&dc(0.5, 2.0), PlayOptions::new());
+    a.fade_master_volume(0.0, 0.1);
+    let out = render(&mut m, 0.2);
+    // halfway through the fade, then silent
+    let mid = out[(RATE as usize / 20) * 2];
+    assert!((mid - 0.25).abs() < 0.02, "halfway: {mid}");
+    assert!(out[out.len() - 2].abs() < 1e-6);
+    a.fade_master_volume(1.0, 0.0);
+    let out = render(&mut m, 0.05);
+    assert!((out[out.len() - 2] - 0.5).abs() < 1e-4);
+}

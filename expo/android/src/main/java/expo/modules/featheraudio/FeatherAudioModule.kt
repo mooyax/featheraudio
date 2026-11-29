@@ -4,6 +4,10 @@
 // The engine runs with manual output: a thread renders blocks with fa_audio_render and
 // writes them to the AudioTrack. Audio focus is left to the app, so it can share the output
 // with other audio modules.
+//
+// Going to the background: the sound fades out (0.1 s), then the AudioTrack and the render
+// thread pause (no battery spent on silence); back in the foreground it fades in (0.25 s).
+// The fade uses the master volume; setMasterVolume while away is applied on return.
 package expo.modules.featheraudio
 
 import android.media.AudioAttributes
@@ -35,6 +39,12 @@ class PlayOptions : Record {
   @Field val doppler: Double = 1.0
 }
 
+class InitOptions : Record {
+  /** iOS only (the audio session category) */
+  @Field val audioSession: String = "ambient"
+  @Field val pauseInBackground: Boolean = true
+}
+
 class FeatherAudioException(message: String) : CodedException(message)
 
 /** A handle or effect target (up to 0x8000000F for buses) as the C side's uint32. */
@@ -47,7 +57,11 @@ class FeatherAudioModule : Module() {
   override fun definition() = ModuleDefinition {
     Name("FeatherAudio")
 
-    Function("init") { Engine.start() }
+    Function("init") { o: InitOptions? -> Engine.start(o ?: InitOptions()) }
+    Function("setAudioSession") { _: String? -> true }
+
+    OnActivityEntersBackground { Engine.goAway() }
+    OnActivityEntersForeground { Engine.comeBack() }
     Function("shutdown") { Engine.shutdown() }
     Function("time") { Native.time(Engine.audio) }
     Function("sampleRate") { Native.sampleRate(Engine.audio) }
@@ -80,7 +94,8 @@ class FeatherAudioModule : Module() {
     Function("activeVoices") { Native.activeVoices(Engine.audio) }
     Function("setMaxVoices") { n: Int -> Native.setMaxVoices(Engine.audio, maxOf(1, n)) }
     Function("stopAll") { Native.stopAll(Engine.audio) }
-    Function("setMasterVolume") { v: Double -> Native.setMasterVolume(Engine.audio, v.toFloat()) }
+    Function("setMasterVolume") { v: Double -> Engine.setMaster(v.toFloat()) }
+    Function("setLimiter") { on: Boolean -> Native.setLimiter(Engine.audio, on) }
 
     Function("createBus") { Native.createBus(Engine.audio) }
     Function("setBusVolume") { b: Int, v: Double -> Native.setBusVolume(Engine.audio, b, v.toFloat()) }
@@ -126,9 +141,20 @@ internal object Engine {
   private var track: AudioTrack? = null
   private var thread: Thread? = null
   @Volatile private var running = false
+  @Volatile private var paused = false
+  private val pauseLock = Object()
+  private var pauseInBackground = true
+  private var master = 1f
+  private var away = false
+  private var awayToken = 0
+  private val main = android.os.Handler(android.os.Looper.getMainLooper())
 
-  @Synchronized fun start(): Boolean {
+  private const val FADE_OUT = 0.1f
+  private const val FADE_IN = 0.25f
+
+  @Synchronized fun start(o: InitOptions): Boolean {
     if (audio != 0L) return true
+    pauseInBackground = o.pauseInBackground
     val rate = AudioTrack.getNativeOutputSampleRate(AudioManager.STREAM_MUSIC).takeIf { it > 0 } ?: 48000
     val a = Native.create(rate)
     if (a == 0L) return false
@@ -157,6 +183,10 @@ internal object Engine {
       android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
       val buf = FloatArray(frames * 2)
       while (running) {
+        if (paused) {
+          synchronized(pauseLock) { while (paused && running) pauseLock.wait() }
+          continue
+        }
         Native.render(a, buf, frames)
         t.write(buf, 0, frames * 2, AudioTrack.WRITE_BLOCKING)
       }
@@ -164,8 +194,53 @@ internal object Engine {
     return true
   }
 
+  @Synchronized fun setMaster(v: Float) {
+    master = v
+    if (!away) Native.setMasterVolume(audio, v)
+  }
+
+  /** Fades out, then pauses the output (once the fade is done). */
+  @Synchronized fun goAway() {
+    if (audio == 0L || !pauseInBackground || away) return
+    away = true
+    val token = ++awayToken
+    Native.fadeMasterVolume(audio, 0f, FADE_OUT)
+    main.postDelayed({
+      synchronized(this) {
+        if (away && awayToken == token && track != null) {
+          paused = true
+          try { track?.pause() } catch (_: Exception) {}
+        }
+      }
+    }, ((FADE_OUT + 0.05f) * 1000).toLong())
+  }
+
+  @Synchronized fun comeBack() {
+    if (audio == 0L || !away) return
+    away = false
+    awayToken++
+    if (paused) {
+      try { track?.play() } catch (_: Exception) {}
+      synchronized(pauseLock) { paused = false; pauseLock.notifyAll() }
+    }
+    Native.fadeMasterVolume(audio, master, FADE_IN)
+  }
+
+  /** Fades to silence (if playing), then stops the output. */
   @Synchronized fun shutdown() {
+    if (audio != 0L && running && !paused && !away) {
+      Native.fadeMasterVolume(audio, 0f, 0.03f)
+      Thread.sleep(50)
+    }
+    away = false
+    master = 1f
+    awayToken++
     running = false
+    if (paused) {
+      // the render thread may be blocked writing to the paused track: let it drain
+      try { track?.play() } catch (_: Exception) {}
+      synchronized(pauseLock) { paused = false; pauseLock.notifyAll() }
+    }
     thread?.join(500)
     thread = null
     track?.let { try { it.stop() } catch (_: Exception) {}; it.release() }
@@ -243,6 +318,8 @@ internal object Native {
   @JvmStatic external fun setMaxVoices(a: Long, n: Int)
   @JvmStatic external fun stopAll(a: Long)
   @JvmStatic external fun setMasterVolume(a: Long, v: Float)
+  @JvmStatic external fun fadeMasterVolume(a: Long, to: Float, s: Float)
+  @JvmStatic external fun setLimiter(a: Long, on: Boolean)
 
   @JvmStatic external fun createBus(a: Long): Int
   @JvmStatic external fun setBusVolume(a: Long, b: Int, v: Float)

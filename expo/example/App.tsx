@@ -67,7 +67,8 @@ export default function App() {
         setStatus(`FAIL: ${why}`);
       };
       try {
-        if (!FA.init()) return fail("init() returned false");
+        if (!FA.init({ audioSession: "ambient" })) return fail("init() returned false");
+        if (!FA.setAudioSession()) return fail("setAudioSession() returned false");
         log(`engine started, ${FA.sampleRate()} Hz`);
         bus.current = { music: FA.createBus(), sfx: FA.createBus() };
         FA.setBusVolume(bus.current.music, 0.8);
@@ -92,6 +93,8 @@ export default function App() {
         const voices = FA.activeVoices();
         await sleep(1200);
         const t1 = FA.time();
+        // the master volume goes back to what was set (the background fade must not clobber it)
+        FA.setMasterVolume(1);
         hs.forEach(FA.stop);
         log(`clock ${t0.toFixed(2)} → ${t1.toFixed(2)} s, voices ${voices}`);
         if (!(t1 - t0 > 1.0)) return fail(`the engine clock did not move (${(t1 - t0).toFixed(2)} s): no audio output`);

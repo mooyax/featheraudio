@@ -32,6 +32,7 @@ pub(crate) enum Command {
     Effect(EffectAt, usize, EffectCmd),
     Listener(ListenerCmd),
     MasterVolume(f32),
+    MasterFade(f32, f32),
     MaxVoices(usize),
     Limiter(bool),
     StopAll,
@@ -564,6 +565,10 @@ impl Mixer {
                 ListenerCmd::SpeedOfSound(c) => self.listener.speed_of_sound = c,
             },
             Command::MasterVolume(x) => self.master.set(x),
+            Command::MasterFade(to, secs) => {
+                let n = self.frames(secs);
+                self.master.fade(to, n);
+            }
             Command::MaxVoices(n) => self.max_voices = n.clamp(1, VOICE_CAPACITY),
             Command::Limiter(on) => {
                 if on != self.limiter_on {

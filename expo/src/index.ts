@@ -88,8 +88,28 @@ const path = (uri: string) => (uri.startsWith("file://") ? decodeURIComponent(ur
 // ---- engine ----
 
 /** Starts the engine and its audio output. Safe to call more than once. */
-export function init(): boolean {
-  return N.init();
+/**
+ * iOS audio session category:
+ * - "ambient" (default): mixes with other apps' sound (music, podcasts) and is silenced by
+ *   the silent switch: what most games want
+ * - "soloAmbient": iOS's own default (stops other apps' sound, follows the silent switch)
+ * - "playback": plays even with the silent switch on (stops other apps' sound)
+ * - "none": leave the session to the app or another module
+ */
+export type AudioSessionCategory = "ambient" | "soloAmbient" | "playback" | "none";
+
+export type InitOptions = {
+  /** iOS only. Set again when the app comes back and after interruptions. */
+  audioSession?: AudioSessionCategory;
+  /**
+   * Fade out (0.1 s) and pause the output when the app goes to the background, fade back in
+   * (0.25 s) when it returns. Default true.
+   */
+  pauseInBackground?: boolean;
+};
+
+export function init(options: InitOptions = {}): boolean {
+  return N.init(options);
 }
 /** Stops the output and frees everything (sounds, sources). */
 export function shutdown(): void {
@@ -147,6 +167,14 @@ export const activeVoices = (): number => N.activeVoices();
 export const setMaxVoices = (n: number): void => N.setMaxVoices(n);
 export const stopAll = (): void => N.stopAll();
 export const setMasterVolume = (volume: number): void => N.setMasterVolume(volume);
+/**
+ * Sets the iOS audio session category again (or changes it): call it after something else
+ * may have changed it, such as an ad or a video player. Returns false if iOS refused.
+ * Does nothing on Android.
+ */
+export const setAudioSession = (category?: AudioSessionCategory): boolean => N.setAudioSession(category ?? null);
+/** The master limiter (on by default) keeps loud mixes from clipping. */
+export const setLimiter = (on: boolean): void => N.setLimiter(on);
 
 // ---- buses ----
 

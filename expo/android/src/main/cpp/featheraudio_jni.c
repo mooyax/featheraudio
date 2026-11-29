@@ -90,6 +90,8 @@ JNIEXPORT jint JNICALL FN(activeVoices)(JNIEnv *env, jclass c, jlong a) { (void)
 JNIEXPORT void JNICALL FN(setMaxVoices)(JNIEnv *env, jclass c, jlong a, jint n) { (void)env; (void)c; fa_set_max_voices(A(a), (uint32_t)n); }
 JNIEXPORT void JNICALL FN(stopAll)(JNIEnv *env, jclass c, jlong a) { (void)env; (void)c; fa_stop_all(A(a)); }
 JNIEXPORT void JNICALL FN(setMasterVolume)(JNIEnv *env, jclass c, jlong a, jfloat v) { (void)env; (void)c; fa_set_master_volume(A(a), v); }
+JNIEXPORT void JNICALL FN(fadeMasterVolume)(JNIEnv *env, jclass c, jlong a, jfloat to, jfloat s) { (void)env; (void)c; fa_fade_master_volume(A(a), to, s); }
+JNIEXPORT void JNICALL FN(setLimiter)(JNIEnv *env, jclass c, jlong a, jboolean on) { (void)env; (void)c; fa_set_limiter(A(a), on ? 1 : 0); }
 
 // buses use the same shapes as voices (a number and values)
 JNIEXPORT jint JNICALL FN(createBus)(JNIEnv *env, jclass c, jlong a) { (void)env; (void)c; return fa_create_bus(A(a)); }

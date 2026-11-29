@@ -4,10 +4,24 @@
 // The engine runs with manual output: an AVAudioSourceNode asks it for every block of sound
 // on the audio thread (fa_audio_render never locks against the game side and never
 // allocates, except while streaming OGG / MP3).
-// The audio session (AVAudioSession) is left to the app, so it can share it with other audio
-// modules; set its category from the app if needed.
+//
+// The audio session: init sets its category (ambient by default: mixes with other apps'
+// sound and follows the silent switch) and sets it again when the app comes back and after
+// an interruption, since other modules (ads, video) may change it. "none" leaves it alone.
+//
+// Going to the background: the sound fades out (0.1 s) before the output pauses, and fades
+// back in (0.25 s) when the app is active again; a sound cut off mid-wave is heard as a pop.
+// The fade uses the master volume; setMasterVolume while away is applied on return.
 import AVFoundation
 import ExpoModulesCore
+import UIKit
+
+struct FAInitOptions: Record {
+  /// "ambient" | "soloAmbient" | "playback" | "none"
+  @Field var audioSession: String = "ambient"
+  /// fade out and pause when the app goes to the background
+  @Field var pauseInBackground: Bool = true
+}
 
 struct FAPlayOptions: Record {
   @Field var volume: Double = 1
@@ -44,13 +58,53 @@ final class FAEngine {
   /// interleaved scratch for the render callback (never resized while running)
   private var scratch = [Float](repeating: 0, count: 8192 * 2)
 
+  private var category = "ambient"
+  private var pauseInBackground = true
+  /// the master volume the app asked for (the fades go back to it)
+  private var master: Float = 1
+  /// in the background, or interrupted: the master volume is held at 0
+  private var away = false
+  /// changes on every away / back, so a pause scheduled earlier can tell it is stale
+  private var awayToken = 0
+
+  static let fadeOutSeconds: Float = 0.1
+  static let fadeInSeconds: Float = 0.25
+
   private init() {
-    NotificationCenter.default.addObserver(self, selector: #selector(restart), name: .AVAudioEngineConfigurationChange, object: nil)
-    NotificationCenter.default.addObserver(self, selector: #selector(restart), name: AVAudioSession.interruptionNotification, object: nil)
+    let c = NotificationCenter.default
+    c.addObserver(self, selector: #selector(restart), name: .AVAudioEngineConfigurationChange, object: nil)
+    c.addObserver(self, selector: #selector(interrupted(_:)), name: AVAudioSession.interruptionNotification, object: nil)
+    c.addObserver(self, selector: #selector(resignActive), name: UIApplication.willResignActiveNotification, object: nil)
+    c.addObserver(self, selector: #selector(enterBackground), name: UIApplication.didEnterBackgroundNotification, object: nil)
+    c.addObserver(self, selector: #selector(becomeActive), name: UIApplication.didBecomeActiveNotification, object: nil)
   }
 
-  func start() -> Bool {
+  /// Sets the audio session's category (and activates it). Returns false if iOS refused.
+  @discardableResult
+  func applySession(_ name: String? = nil) -> Bool {
+    if let n = name { category = n }
+    let cat: AVAudioSession.Category
+    switch category {
+    case "none": return true
+    case "soloAmbient": cat = .soloAmbient
+    case "playback": cat = .playback
+    default: cat = .ambient
+    }
+    let s = AVAudioSession.sharedInstance()
+    do {
+      if s.category != cat { try s.setCategory(cat, mode: .default) }
+      try s.setActive(true)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  func start(_ o: FAInitOptions) -> Bool {
     if audio != nil { return true }
+    category = o.audioSession
+    pauseInBackground = o.pauseInBackground
+    applySession()
     let e = AVAudioEngine()
     let outFormat = e.outputNode.outputFormat(forBus: 0)
     let rate = outFormat.sampleRate > 0 ? outFormat.sampleRate : 48000
@@ -89,7 +143,19 @@ final class FAEngine {
     }
   }
 
+  func setMaster(_ v: Float) {
+    master = v
+    if !away { fa_set_master_volume(audio, v) }
+  }
+
+  /// Fades to silence (if running), then stops the output.
   func shutdown() {
+    if let a = audio, let e = engine, e.isRunning, !away {
+      fa_fade_master_volume(a, 0, 0.03)
+      Thread.sleep(forTimeInterval: 0.05)
+    }
+    away = false
+    master = 1
     engine?.stop()
     engine = nil
     node = nil
@@ -103,9 +169,66 @@ final class FAEngine {
 
   @objc private func restart() {
     DispatchQueue.main.async {
-      if let e = self.engine, !e.isRunning {
+      if let e = self.engine, !e.isRunning, !self.away {
         e.prepare()
         try? e.start()
+      }
+    }
+  }
+
+  private func goAway(fade: Bool) {
+    guard let a = audio else { return }
+    if !away {
+      away = true
+      awayToken += 1
+      fa_fade_master_volume(a, 0, fade ? FAEngine.fadeOutSeconds : 0)
+    }
+  }
+
+  private func comeBack() {
+    guard let a = audio else { return }
+    applySession()
+    if let e = engine, !e.isRunning {
+      e.prepare()
+      try? e.start()
+    }
+    if away {
+      away = false
+      awayToken += 1
+      fa_fade_master_volume(a, master, FAEngine.fadeInSeconds)
+    }
+  }
+
+  @objc private func resignActive() {
+    DispatchQueue.main.async {
+      if self.pauseInBackground { self.goAway(fade: true) }
+    }
+  }
+
+  @objc private func enterBackground() {
+    DispatchQueue.main.async {
+      guard self.pauseInBackground, self.away else { return }
+      let token = self.awayToken
+      // pause once the fade is done (unless the app came back meanwhile)
+      DispatchQueue.main.asyncAfter(deadline: .now() + Double(FAEngine.fadeOutSeconds) + 0.05) {
+        if self.away, self.awayToken == token { self.engine?.pause() }
+      }
+    }
+  }
+
+  @objc private func becomeActive() {
+    DispatchQueue.main.async { self.comeBack() }
+  }
+
+  @objc private func interrupted(_ n: Notification) {
+    guard let raw = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+          let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+    DispatchQueue.main.async {
+      if type == .began {
+        // iOS has already stopped the output: start silent when it comes back
+        self.goAway(fade: false)
+      } else if UIApplication.shared.applicationState == .active {
+        self.comeBack()
       }
     }
   }
@@ -184,7 +307,8 @@ public class FeatherAudioModule: Module {
     let E = FAEngine.shared
     let h = { (x: Double) in UInt32(truncatingIfNeeded: Int64(x)) }
 
-    Function("init") { () -> Bool in E.start() }
+    Function("init") { (o: FAInitOptions?) -> Bool in E.start(o ?? FAInitOptions()) }
+    Function("setAudioSession") { (category: String?) -> Bool in E.applySession(category) }
     Function("shutdown") { E.shutdown() }
     Function("time") { () -> Double in fa_time(E.audio) }
     Function("sampleRate") { () -> Int in Int(fa_audio_sample_rate(E.audio)) }
@@ -219,7 +343,8 @@ public class FeatherAudioModule: Module {
     Function("activeVoices") { () -> Int in Int(fa_active_voices(E.audio)) }
     Function("setMaxVoices") { (n: Int) in fa_set_max_voices(E.audio, UInt32(max(1, n))) }
     Function("stopAll") { fa_stop_all(E.audio) }
-    Function("setMasterVolume") { (v: Double) in fa_set_master_volume(E.audio, Float(v)) }
+    Function("setMasterVolume") { (v: Double) in E.setMaster(Float(v)) }
+    Function("setLimiter") { (on: Bool) in fa_set_limiter(E.audio, on ? 1 : 0) }
 
     Function("createBus") { () -> Int in Int(fa_create_bus(E.audio)) }
     Function("setBusVolume") { (b: Int, v: Double) in fa_set_bus_volume(E.audio, UInt32(max(0, b)), Float(v)) }
