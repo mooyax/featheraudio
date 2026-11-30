@@ -38,6 +38,9 @@ pub struct ReplayerState {
     pub timing_mode: TimingMode,
     pub muted: [bool; PAULA_VOICES],
     pub mod2wav_ongoing: bool,
+    /// end-of-song detection without mod2wav's other effects (the display keeps updating):
+    /// Engine::set_stop_at_end
+    pub track_end: bool,
     pub row_visit_table: Vec<bool>,
     pub playback_seconds: f64,
     pub led_filter_enabled: bool,
@@ -68,6 +71,7 @@ impl Default for ReplayerState {
             timing_mode: TimingMode::Cia,
             muted: [false; PAULA_VOICES],
             mod2wav_ongoing: false,
+            track_end: false,
             row_visit_table: vec![false; 128 * MOD_ROWS],
             playback_seconds: 0.0,
             led_filter_enabled: false,
@@ -321,7 +325,7 @@ impl Engine {
             self.rep.p_break_flag = true;
 
             // for MOD2WAV end-of-song detection
-            if self.rep.mod2wav_ongoing {
+            if self.rep.mod2wav_ongoing || self.rep.track_end {
                 let mut p = self.rep.p_break_position as i32;
                 while p <= row as i32 {
                     let idx = (self.rep.mod_pos as i32 * MOD_ROWS as i32 + p) as usize;
@@ -990,7 +994,7 @@ impl Engine {
                     self.update_ui_positions();
                 }
 
-                if self.rep.mod2wav_ongoing {
+                if self.rep.mod2wav_ongoing || self.rep.track_end {
                     self.rep.mod_render_done = true;
                 }
             }
@@ -1014,7 +1018,7 @@ impl Engine {
     }
 
     fn set_curr_row_to_visited(&mut self) {
-        if self.rep.mod2wav_ongoing {
+        if self.rep.mod2wav_ongoing || self.rep.track_end {
             let idx = self.rep.mod_pos as i32 * MOD_ROWS as i32 + self.song.row as i32;
             if let Some(v) = self.rep.row_visit_table.get_mut(idx as usize) {
                 *v = true;
@@ -1023,7 +1027,7 @@ impl Engine {
     }
 
     fn render_end_check(&mut self) -> bool {
-        if !self.rep.mod2wav_ongoing {
+        if !(self.rep.mod2wav_ongoing || self.rep.track_end) {
             return true;
         }
         if self.rep.patt_del_time2 == 0 && self.song.tick == self.song.speed - 1 {

@@ -355,4 +355,21 @@ mod end_tests {
         m.render(&mut out);
         assert!(!a.is_playing(looped), "stopped at the next end");
     }
+
+    #[test]
+    fn mod_end_detection_keeps_the_display_going() {
+        // stopping at the end must not freeze the position and the VU meters (for a player's
+        // display): only mod2wav itself turns those off
+        use super::protracker::engine::{Engine, EngineConfig};
+        let data = std::fs::read(format!("{}/tests/data/loop-end.mod", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let song = super::protracker::module::Module::load(&data, super::protracker::module::DEFAULT_MAX_SAMPLE_LENGTH).unwrap();
+        let mut e = Engine::new(song, EngineConfig { output_rate: 48000, ..EngineConfig::default() });
+        e.set_stop_at_end(true);
+        e.play_song();
+        let vu0 = e.rep.vu_trigger;
+        let mut out = vec![0i16; 48000 * 2];
+        e.render(&mut out);
+        assert!(e.song.curr_row > 0, "row {}", e.song.curr_row);
+        assert_ne!(e.rep.vu_trigger, vu0, "no VU triggers");
+    }
 }

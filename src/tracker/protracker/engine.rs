@@ -222,7 +222,8 @@ impl Engine {
             self.rep.row_visit_table.fill(false);
         }
         self.stop_at_end = on;
-        self.rep.mod2wav_ongoing = on;
+        // the end detection only: the position and the VU meters keep updating for a display
+        self.rep.track_end = on;
     }
 
     /// Real-time style rendering (what the SDL audio callback does):
