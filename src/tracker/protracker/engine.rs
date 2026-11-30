@@ -276,10 +276,17 @@ impl Engine {
 
     /// Starts normal song playback from order 0 (for real-time playback).
     pub fn play_song(&mut self) {
+        self.play_from(0);
+    }
+
+    /// Starts normal song playback from song position `pos` (clamped to the song), as if
+    /// newly started: the end of the song is looked for again (with set_stop_at_end).
+    pub fn play_from(&mut self, pos: i16) {
         self.ended = false;
         self.end_pending = false;
         self.rep.row_visit_table.fill(false);
         self.rep.play_mode = super::replayer::PlayMode::Normal;
-        self.mod_play(-1, 0, 0);
+        let pos = pos.clamp(0, (self.song.song_length as i16 - 1).max(0));
+        self.mod_play(-1, pos, 0);
     }
 }
