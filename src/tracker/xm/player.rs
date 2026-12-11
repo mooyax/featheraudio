@@ -1555,8 +1555,12 @@ impl XmPlayer {
     // GUI helpers
     // ------------------------------------------------------------------
 
-    /// Current channel level 0..1 (volume after envelopes), for VU meters
+    /// Current channel level 0..1 (volume after envelopes), for VU meters.
+    /// A channel the song does not have is silent (0).
     pub fn level(&self, ch: usize) -> f32 {
+        if ch >= self.m.num_channels {
+            return 0.0;
+        }
         let v = &self.voices[ch];
         if !v.active || self.muted[ch] {
             return 0.0;
@@ -1564,8 +1568,13 @@ impl XmPlayer {
         v.volume
     }
 
-    /// 40 points of the waveform playing on `ch` and its volume 0..64
+    /// 40 points of the waveform playing on `ch` and its volume 0..64.
+    /// `None` for a channel the song does not have (the voices past the song's channels
+    /// are the fade-out voices, not channels).
     pub fn scope(&self, ch: usize) -> Option<([i8; 40], u8)> {
+        if ch >= self.m.num_channels {
+            return None;
+        }
         let v = &self.voices[ch];
         if !v.active {
             return None;

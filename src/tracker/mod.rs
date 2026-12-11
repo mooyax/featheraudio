@@ -373,3 +373,121 @@ mod end_tests {
         assert_ne!(e.rep.vu_trigger, vu0, "no VU triggers");
     }
 }
+
+/// Asking for the scope or level of a channel the song does not have (a player that shows a
+/// fixed number of scopes, or a channel number from the UI) must give silence, not panic.
+#[cfg(test)]
+mod scope_range_tests {
+    /// channel numbers past the song's `n` channels, up to well past every voice array
+    #[allow(dead_code)]
+    fn past(n: usize) -> Vec<usize> {
+        vec![n, n + 1, 2 * n - 1, 2 * n, 31, 32, 63, 64, 255, 256, 1000, usize::MAX]
+            .into_iter()
+            .filter(|&c| c >= n)
+            .collect()
+    }
+
+    #[allow(dead_code)]
+    fn read(file: &str) -> Vec<u8> {
+        std::fs::read(format!("{}/tests/data/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    }
+
+    /// A 4-channel S3M: a looped 32-byte square wave struck on channel 1 in row 0.
+    #[cfg(feature = "it")]
+    fn tiny_s3m() -> Vec<u8> {
+        let mut d = vec![0u8; 0x100];
+        d[0..4].copy_from_slice(b"test");
+        d[0x1C] = 0x1A;
+        d[0x1D] = 0x10; // S3M
+        d[0x20..0x22].copy_from_slice(&2u16.to_le_bytes()); // orders
+        d[0x22..0x24].copy_from_slice(&1u16.to_le_bytes()); // samples
+        d[0x24..0x26].copy_from_slice(&1u16.to_le_bytes()); // patterns
+        d[0x28..0x2A].copy_from_slice(&0x1320u16.to_le_bytes()); // Scream Tracker 3.20
+        d[0x2A..0x2C].copy_from_slice(&2u16.to_le_bytes()); // unsigned samples
+        d[0x2C..0x30].copy_from_slice(b"SCRM");
+        d[0x30] = 64; // global volume
+        d[0x31] = 6; // speed
+        d[0x32] = 125; // tempo
+        d[0x33] = 0xB0; // stereo, master volume 48
+        d[0x40..0x60].fill(0xFF);
+        d[0x40..0x44].copy_from_slice(&[0, 8, 1, 9]); // L R L R
+        d[0x60..0x62].copy_from_slice(&[0, 0xFF]); // orders: pattern 0, end
+        d[0x62..0x64].copy_from_slice(&7u16.to_le_bytes()); // sample header at 0x70
+        d[0x64..0x66].copy_from_slice(&14u16.to_le_bytes()); // pattern at 0xE0
+        // sample header
+        let s = 0x70;
+        d[s] = 1; // PCM
+        d[s + 0x0E..s + 0x10].copy_from_slice(&12u16.to_le_bytes()); // data at 0xC0
+        d[s + 0x10..s + 0x14].copy_from_slice(&32u32.to_le_bytes()); // length
+        d[s + 0x14..s + 0x18].copy_from_slice(&0u32.to_le_bytes()); // loop start
+        d[s + 0x18..s + 0x1C].copy_from_slice(&32u32.to_le_bytes()); // loop end
+        d[s + 0x1C] = 64; // volume
+        d[s + 0x1F] = 1; // looped
+        d[s + 0x20..s + 0x24].copy_from_slice(&8363u32.to_le_bytes());
+        d[s + 0x30..s + 0x36].copy_from_slice(b"square");
+        d[s + 0x4C..s + 0x50].copy_from_slice(b"SCRS");
+        // sample data (unsigned 8-bit)
+        for (i, x) in d[0xC0..0xE0].iter_mut().enumerate() {
+            *x = if i < 16 { 0xE0 } else { 0x20 };
+        }
+        // pattern: row 0, channel 1: C-4, sample 1; then 63 empty rows
+        let p = 0xE0;
+        let body = [0x20u8, 0x40, 1, 0];
+        d[p..p + 2].copy_from_slice(&((body.len() + 2 + 63) as u16).to_le_bytes());
+        d[p + 2..p + 2 + body.len()].copy_from_slice(&body);
+        d
+    }
+
+    #[cfg(feature = "xm")]
+    #[test]
+    fn xm_channels_past_the_song_are_silent() {
+        use super::xm::{format, XmPlayer};
+        let mut p = XmPlayer::new(format::load(&read("loop-end.xm")).unwrap(), 48000);
+        p.play_from(0);
+        let mut out = vec![0.0; 960 * 2];
+        p.render_f32(&mut out);
+        let n = p.num_channels();
+        assert!(p.scope(0).is_some(), "the song plays on channel 1");
+        assert!(p.level(0) > 0.0, "the song plays on channel 1");
+        for ch in past(n) {
+            assert_eq!(p.scope(ch), None, "scope of channel {ch} ({n} in the song)");
+            assert_eq!(p.level(ch), 0.0, "level of channel {ch} ({n} in the song)");
+        }
+    }
+
+    #[cfg(feature = "it")]
+    #[test]
+    fn it_and_s3m_channels_past_the_song_are_silent() {
+        use super::it::{ItModule, ItPlayer};
+        for (name, data) in [("loop-end.it", read("loop-end.it")), ("tiny S3M", tiny_s3m())] {
+            let m = ItModule::load_any(&data).unwrap();
+            let mut p = ItPlayer::new(m, 48000);
+            p.play_from(0);
+            let mut out = vec![0.0; 960 * 2];
+            p.render_f32(&mut out);
+            let n = p.m.num_channels;
+            assert!(p.scope(0).is_some(), "{name}: the song plays on channel 1");
+            assert!(p.level(0) > 0.0, "{name}: the song plays on channel 1");
+            for ch in past(n) {
+                assert_eq!(p.scope(ch), None, "{name}: scope of channel {ch} ({n} in the song)");
+                assert_eq!(p.level(ch), 0.0, "{name}: level of channel {ch} ({n} in the song)");
+            }
+        }
+    }
+
+    #[cfg(feature = "mod")]
+    #[test]
+    fn mod_channels_past_paulas_four_are_silent() {
+        use super::protracker::engine::{Engine, EngineConfig};
+        use super::protracker::module::{Module, DEFAULT_MAX_SAMPLE_LENGTH};
+        let song = Module::load(&read("loop-end.mod"), DEFAULT_MAX_SAMPLE_LENGTH).unwrap();
+        let mut e = Engine::new(song, EngineConfig { output_rate: 48000, ..EngineConfig::default() });
+        e.play_song();
+        let mut out = vec![0i16; 960 * 2];
+        e.render(&mut out);
+        assert!(e.paula.scope_info(0).is_some(), "the song plays on channel 1");
+        for ch in past(4) {
+            assert_eq!(e.paula.scope_info(ch), None, "scope of channel {ch}");
+        }
+    }
+}

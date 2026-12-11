@@ -153,9 +153,10 @@ impl Paula {
     }
 
     /// Scope info for a voice: (current read position, bytes left in this DMA
-    /// cycle, loop start, loop length in bytes, volume 0..64). `None` if inactive.
+    /// cycle, loop start, loop length in bytes, volume 0..64). `None` if inactive, and for
+    /// a channel past Paula's four.
     pub fn scope_info(&self, ch: usize) -> Option<(usize, usize, usize, usize, u8)> {
-        let v = &self.voice[ch];
+        let v = self.voice.get(ch)?;
         if !v.active {
             return None;
         }
