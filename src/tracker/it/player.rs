@@ -1845,7 +1845,12 @@ impl ItPlayer {
 
     /// The sample waveform around the current play position of host channel `ch`
     /// (or its newest background voice), for the scopes. Returns (40 points, volume 0..64).
+    /// `None` for a channel the song does not have (the voices past the song's channels are
+    /// background voices, not channels).
     pub fn scope(&self, ch: usize) -> Option<([i8; 40], u8)> {
+        if ch >= self.m.num_channels {
+            return None;
+        }
         let c = if self.chn[ch].active && !self.chn[ch].kill {
             &self.chn[ch]
         } else {
@@ -1883,7 +1888,11 @@ impl ItPlayer {
     }
 
     /// Level (0..1) of host channel `ch` including its background voices.
+    /// A channel the song does not have is silent (0).
     pub fn level(&self, ch: usize) -> f32 {
+        if ch >= self.m.num_channels {
+            return 0.0;
+        }
         let mut v = 0i32;
         if self.chn[ch].active && !self.chn[ch].kill {
             v = self.chn[ch].final_vol;
