@@ -427,6 +427,9 @@ pub fn load(d: &[u8]) -> Result<XmModule, XmError> {
                 let table: Vec<i8> = r.bytes(16).iter().map(|&b| b as i8).collect();
                 let bytes = (s.length + 1) / 2;
                 let src = r.bytes(bytes);
+                // never longer than what the file holds: a broken length must not take
+                // gigabytes of memory
+                s.length = s.length.min(src.len() * 2);
                 let mut v: i8 = 0;
                 let mut out = Vec::with_capacity(s.length + 1);
                 for &b in src {
@@ -440,6 +443,8 @@ pub fn load(d: &[u8]) -> Result<XmModule, XmError> {
                 s.data = out;
             } else {
                 let src = r.bytes(len_bytes as usize);
+                // (as above)
+                s.length = s.length.min(src.len() / if is16 { 2 } else { 1 });
                 let n = s.length;
                 // delta decoding (and stereo mixdown, like delta2Samp)
                 if is16 {

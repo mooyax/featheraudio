@@ -6,7 +6,8 @@ use crate::effects::{Effect, MAX_EFFECTS, WET};
 use crate::source::Instance;
 use crate::spatial::{self, Listener, Spatial};
 use crate::{Bus, Handle, PlayOptions};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 
@@ -91,6 +92,10 @@ pub(crate) struct Clock {
     pub renders: AtomicU64,
     /// frames rendered in total
     pub frames: AtomicU64,
+    /// nothing was sounding (and no effect ringing out) at the end of the last render
+    pub idle: AtomicBool,
+    /// sounds given up because their source panicked
+    pub failures: AtomicU32,
 }
 
 /// Sent back to [`Audio`](crate::Audio) to be dropped there, so the audio thread never frees
@@ -597,7 +602,19 @@ impl Mixer {
         self.clock
             .frames
             .fetch_add((out.len() / 2) as u64, Ordering::Release);
+        self.clock.idle.store(self.is_idle(), Ordering::Release);
         self.clock.renders.fetch_add(1, Ordering::Release);
+    }
+
+    /// Nothing to hear and nothing coming: no running voice (a delayed start counts as running,
+    /// a paused one does not) and no echo or reverb still ringing on a bus.
+    fn is_idle(&self) -> bool {
+        let running = |v: &Voice| !v.paused && !self.buses[v.bus].paused;
+        let ringing = |b: &BusState| {
+            has_effects(&b.effects)
+                && (b.quiet as f32) < chain_tail(&b.effects) * self.rate as f32 + BLOCK as f32
+        };
+        !self.voices.iter().any(running) && !self.buses.iter().any(ringing)
     }
 
     fn render_block(&mut self, out: &mut [f32]) {
@@ -639,7 +656,14 @@ impl Mixer {
                 }
                 None => (pan_gains(v.pan), 1.0),
             };
-            let got = v.inst.render(&mut self.tmp[..want * 2]);
+            // a source that panics (a broken tracker module, say) ends in silence instead of
+            // taking the app down with it. Only in builds with panic = "unwind"; with "abort"
+            // this costs and does nothing.
+            let tmp = &mut self.tmp[..want * 2];
+            let got = catch_unwind(AssertUnwindSafe(|| v.inst.render(tmp))).unwrap_or_else(|_| {
+                self.clock.failures.fetch_add(1, Ordering::Relaxed);
+                0
+            });
             if got > 0 && has_effects(&v.effects) {
                 run_chain(
                     &mut v.effects,

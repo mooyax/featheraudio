@@ -124,7 +124,26 @@ pub unsafe extern "C" fn fa_time(a: *const FaAudio) -> f64 {
     audio(a).map_or(0.0, |a| a.audio.time())
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn fa_is_idle(a: *const FaAudio) -> i32 {
+    audio(a).map_or(1, |a| a.audio.is_idle() as i32)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fa_failures(a: *const FaAudio) -> u32 {
+    audio(a).map_or(0, |a| a.audio.failures())
+}
+
 // ---------- sources ----------
+
+/// Runs a loader; a panic in it (a file broken in a way the decoder does not expect) becomes
+/// an ordinary error in builds with panic = "unwind".
+fn guarded(load: impl FnOnce() -> *mut FaSource) -> *mut FaSource {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(load)).unwrap_or_else(|_| {
+        set_error("the file broke the decoder");
+        std::ptr::null_mut()
+    })
+}
 
 fn new_source(src: Box<dyn Source>, duration: f64) -> *mut FaSource {
     Box::into_raw(Box::new(FaSource { src, duration }))
@@ -142,6 +161,10 @@ unsafe fn bytes<'a>(data: *const u8, len: usize) -> Option<&'a [u8]> {
 #[no_mangle]
 pub unsafe extern "C" fn fa_source_load(data: *const u8, len: usize) -> *mut FaSource {
     let Some(b) = bytes(data, len) else { return std::ptr::null_mut() };
+    guarded(|| load(b))
+}
+
+fn load(b: &[u8]) -> *mut FaSource {
     let wav_err = match Wav::from_bytes(b) {
         Ok(w) => {
             let d = w.duration();
@@ -162,13 +185,13 @@ pub unsafe extern "C" fn fa_source_stream(data: *const u8, len: usize) -> *mut F
     let Some(_b) = bytes(data, len) else { return std::ptr::null_mut() };
     #[cfg(any(feature = "ogg", feature = "mp3"))]
     {
-        match featheraudio::Stream::from_vec(_b.to_vec()) {
+        guarded(|| match featheraudio::Stream::from_vec(_b.to_vec()) {
             Ok(s) => new_source(Box::new(s), -1.0),
             Err(e) => {
                 set_error(e);
                 std::ptr::null_mut()
             }
-        }
+        })
     }
     #[cfg(not(any(feature = "ogg", feature = "mp3")))]
     {

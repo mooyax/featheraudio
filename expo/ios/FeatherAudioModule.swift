@@ -12,6 +12,9 @@
 // Going to the background: the sound fades out (0.1 s) before the output pauses, and fades
 // back in (0.25 s) when the app is active again; a sound cut off mid-wave is heard as a pop.
 // The fade uses the master volume; setMasterVolume while away is applied on return.
+//
+// When nothing has sounded for a while the output pauses too, until the next sound, so a
+// quiet game spends no battery on silence.
 import AVFoundation
 import ExpoModulesCore
 import UIKit
@@ -21,6 +24,8 @@ struct FAInitOptions: Record {
   @Field var audioSession: String = "ambient"
   /// fade out and pause when the app goes to the background
   @Field var pauseInBackground: Bool = true
+  /// stop the output after this many seconds without a sound; 0: never
+  @Field var idleSeconds: Double = 10
 }
 
 struct FAPlayOptions: Record {
@@ -67,6 +72,12 @@ final class FAEngine {
   /// changes on every away / back, so a pause scheduled earlier can tell it is stale
   private var awayToken = 0
 
+  // the output pauses when nothing sounds (main queue only)
+  private var idleSeconds = 10.0
+  private var idleTimer: Timer?
+  private var quietSince: Date?
+  private var idlePaused = false
+
   static let fadeOutSeconds: Float = 0.1
   static let fadeInSeconds: Float = 0.25
 
@@ -104,6 +115,7 @@ final class FAEngine {
     if audio != nil { return true }
     category = o.audioSession
     pauseInBackground = o.pauseInBackground
+    idleSeconds = o.idleSeconds
     applySession()
     let e = AVAudioEngine()
     let outFormat = e.outputNode.outputFormat(forBus: 0)
@@ -120,8 +132,87 @@ final class FAEngine {
     engine = e
     node = n
     e.prepare()
+    if idleSeconds > 0 { DispatchQueue.main.async { self.watchIdle() } }
     do { try e.start() } catch { return false }
     return true
+  }
+
+  // ---- pausing when nothing sounds ----
+
+  private func watchIdle() {
+    idleTimer?.invalidate()
+    guard audio != nil else { return }
+    quietSince = nil
+    let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.idleTick() }
+    t.tolerance = 0.3
+    RunLoop.main.add(t, forMode: .common)
+    idleTimer = t
+  }
+
+  private func idleTick() {
+    // shutdown (on the JavaScript thread) must not free the engine under this
+    idleLock.lock(); defer { idleLock.unlock() }
+    guard let a = audio, let e = engine, !away else { quietSince = nil; return }
+    if idlePaused {
+      // takes the commands sent meanwhile (they must not pile up), and notices a sound. Only
+      // this queue starts the output, so nothing else renders now.
+      fa_audio_render(a, &idleBuffer, 0)
+      if fa_is_idle(a) == 0 { startOutput() }
+      return
+    }
+    if !e.isRunning {
+      // stopped by something else (an ad or a video player closed the audio session)
+      if UIApplication.shared.applicationState == .active { startOutput() }
+      return
+    }
+    guard fa_is_idle(a) != 0 else { quietSince = nil; return }
+    guard let since = quietSince else { quietSince = Date(); return }
+    if Date().timeIntervalSince(since) >= idleSeconds {
+      e.pause()
+      idlePaused = true
+      quietSince = nil
+    }
+  }
+
+  private var idleBuffer: [Float] = [0, 0]
+  private let idleLock = NSLock()
+
+  /// Starts the output if it is not running.
+  private func startOutput() {
+    idlePaused = false
+    quietSince = nil
+    if let e = engine, !e.isRunning {
+      e.prepare()
+      try? e.start()
+    }
+  }
+
+  /// Starts the output again if something else stopped it.
+  func revive() {
+    DispatchQueue.main.async {
+      if self.audio != nil, !self.away, !self.idlePaused { self.startOutput() }
+    }
+  }
+
+  /// A sound may have started: the output comes back if it was paused for silence.
+  func wake() {
+    if idleSeconds <= 0 { return }
+    DispatchQueue.main.async {
+      self.quietSince = nil
+      if self.idlePaused, !self.away { self.startOutput() }
+    }
+  }
+
+  /// For a diagnostics screen.
+  func status() -> [String: Any] {
+    let running = engine?.isRunning ?? false
+    return [
+      "output": audio == nil ? "off" : away ? "away" : running ? "playing" : idlePaused ? "idle" : "stopped",
+      "voices": Int(fa_active_voices(audio)),
+      "failures": Int(fa_failures(audio)),
+      "sampleRate": Int(fa_audio_sample_rate(audio)),
+      "bufferFrames": Int(AVAudioSession.sharedInstance().ioBufferDuration * AVAudioSession.sharedInstance().sampleRate),
+    ]
   }
 
   private func render(frames: Int, abl: UnsafeMutablePointer<AudioBufferList>) {
@@ -156,6 +247,10 @@ final class FAEngine {
     }
     away = false
     master = 1
+    idlePaused = false
+    let timer = idleTimer
+    idleTimer = nil
+    DispatchQueue.main.async { timer?.invalidate() }
     engine?.stop()
     engine = nil
     node = nil
@@ -163,13 +258,16 @@ final class FAEngine {
     for (_, s) in sources { fa_source_destroy(s) }
     sources.removeAll()
     lock.unlock()
-    if let a = audio { fa_audio_destroy(a) }
+    idleLock.lock()
+    let a = audio
     audio = nil
+    idleLock.unlock()
+    if let a = a { fa_audio_destroy(a) }
   }
 
   @objc private func restart() {
     DispatchQueue.main.async {
-      if let e = self.engine, !e.isRunning, !self.away {
+      if let e = self.engine, !e.isRunning, !self.away, !self.idlePaused {
         e.prepare()
         try? e.start()
       }
@@ -188,10 +286,7 @@ final class FAEngine {
   private func comeBack() {
     guard let a = audio else { return }
     applySession()
-    if let e = engine, !e.isRunning {
-      e.prepare()
-      try? e.start()
-    }
+    startOutput()
     if away {
       away = false
       awayToken += 1
@@ -270,6 +365,7 @@ final class FAEngine {
       if let t = clocked { return fa_play_clocked(a, t, s, p) }
       return fa_play(a, s, p)
     }
+    defer { if !o.paused { wake() } }
     if let pos = o.position {
       let (x, y, z) = v3(pos)
       var sp = fa_spatial_default(x, y, z)
@@ -308,7 +404,12 @@ public class FeatherAudioModule: Module {
     let h = { (x: Double) in UInt32(truncatingIfNeeded: Int64(x)) }
 
     Function("init") { (o: FAInitOptions?) -> Bool in E.start(o ?? FAInitOptions()) }
-    Function("setAudioSession") { (category: String?) -> Bool in E.applySession(category) }
+    Function("setAudioSession") { (category: String?) -> Bool in
+      let ok = E.applySession(category)
+      E.revive()
+      return ok
+    }
+    Function("status") { () -> [String: Any] in E.status() }
     Function("shutdown") { E.shutdown() }
     Function("time") { () -> Double in fa_time(E.audio) }
     Function("sampleRate") { () -> Int in Int(fa_audio_sample_rate(E.audio)) }
@@ -336,7 +437,7 @@ public class FeatherAudioModule: Module {
     Function("fadeVolume") { (x: Double, to: Double, s: Double) in fa_fade_volume(E.audio, h(x), Float(to), Float(s)) }
     Function("setPan") { (x: Double, v: Double) in fa_set_pan(E.audio, h(x), Float(v)) }
     Function("setSpeed") { (x: Double, v: Double) in fa_set_speed(E.audio, h(x), Float(v)) }
-    Function("setPaused") { (x: Double, v: Bool) in fa_set_paused(E.audio, h(x), v ? 1 : 0) }
+    Function("setPaused") { (x: Double, v: Bool) in fa_set_paused(E.audio, h(x), v ? 1 : 0); if !v { E.wake() } }
     Function("setLooping") { (x: Double, v: Bool) in fa_set_looping(E.audio, h(x), v ? 1 : 0) }
     Function("setProtected") { (x: Double, v: Bool) in fa_set_protected(E.audio, h(x), v ? 1 : 0) }
     Function("isPlaying") { (x: Double) -> Bool in fa_is_playing(E.audio, h(x)) != 0 }
@@ -349,7 +450,7 @@ public class FeatherAudioModule: Module {
     Function("createBus") { () -> Int in Int(fa_create_bus(E.audio)) }
     Function("setBusVolume") { (b: Int, v: Double) in fa_set_bus_volume(E.audio, UInt32(max(0, b)), Float(v)) }
     Function("fadeBusVolume") { (b: Int, to: Double, s: Double) in fa_fade_bus_volume(E.audio, UInt32(max(0, b)), Float(to), Float(s)) }
-    Function("setBusPaused") { (b: Int, v: Bool) in fa_set_bus_paused(E.audio, UInt32(max(0, b)), v ? 1 : 0) }
+    Function("setBusPaused") { (b: Int, v: Bool) in fa_set_bus_paused(E.audio, UInt32(max(0, b)), v ? 1 : 0); if !v { E.wake() } }
     Function("stopBus") { (b: Int) in fa_stop_bus(E.audio, UInt32(max(0, b))) }
 
     Function("setFilter") { (t: Double, slot: Int, kind: Int, cutoff: Double, q: Double) in

@@ -786,3 +786,95 @@ fn master_volume_fades() {
     let out = render(&mut m, 0.05);
     assert!((out[out.len() - 2] - 0.5).abs() < 1e-4);
 }
+
+#[test]
+fn idle_when_nothing_sounds() {
+    let (a, mut m) = manual(RATE);
+    render(&mut m, 0.01);
+    assert!(a.is_idle(), "nothing has been played");
+
+    // an empty render is enough to take the commands
+    let h = a.play_with(&dc(0.5, 0.1), PlayOptions::new().looping(true));
+    m.render(&mut []);
+    assert!(!a.is_idle(), "a sound has started");
+
+    // a paused sound is not heard; a delayed one is coming
+    a.set_paused(h, true);
+    render(&mut m, 0.05);
+    assert!(a.is_idle(), "paused");
+    a.set_paused(h, false);
+    m.render(&mut []);
+    assert!(!a.is_idle(), "resumed");
+    let bus = a.create_bus().unwrap();
+    a.stop(h);
+    a.play_with(&dc(0.5, 0.1), PlayOptions::new().bus(bus).delay(0.5));
+    render(&mut m, 0.1);
+    assert!(!a.is_idle(), "a delayed start");
+    a.set_bus_paused(bus, true);
+    render(&mut m, 0.05);
+    assert!(a.is_idle(), "its bus is paused");
+    a.set_bus_paused(bus, false);
+    render(&mut m, 0.6);
+    assert!(a.is_idle(), "it has ended");
+}
+
+#[cfg(feature = "effects")]
+#[test]
+fn not_idle_while_an_echo_rings() {
+    let (a, mut m) = manual(RATE);
+    a.set_effect(Bus::MAIN, 0, crate::effects::Echo::new(0.2, 0.5));
+    render(&mut m, 0.05);
+    assert!(a.is_idle(), "an effect alone makes no sound");
+    a.play(&dc(0.5, 0.05));
+    render(&mut m, 0.1);
+    assert_eq!(a.active_voices(), 0);
+    assert!(!a.is_idle(), "the echo is still coming");
+    render(&mut m, 30.0);
+    assert!(a.is_idle());
+}
+
+/// A source that panics after `good` frames, or at once when it is started.
+struct Broken {
+    good: usize,
+    at_start: bool,
+}
+
+struct BrokenInstance(usize);
+
+impl Source for Broken {
+    fn instance(&self, _rate: u32) -> Box<dyn Instance> {
+        assert!(!self.at_start, "broken file");
+        Box::new(BrokenInstance(self.good))
+    }
+}
+
+impl Instance for BrokenInstance {
+    fn render(&mut self, out: &mut [f32]) -> usize {
+        let n = out.len() / 2;
+        assert!(self.0 >= n, "broken file");
+        self.0 -= n;
+        out.fill(0.25);
+        n
+    }
+}
+
+#[test]
+fn a_panicking_source_ends_in_silence() {
+    let (a, mut m) = manual(RATE);
+    let good = a.play_with(&dc(0.5, 1.0), PlayOptions::new().looping(true));
+    let bad = a.play(&Broken { good: 4800, at_start: false });
+    assert_eq!(last(&render(&mut m, 0.05)), (0.75, 0.75));
+    let out = render(&mut m, 0.2);
+    assert_eq!(last(&out), (0.5, 0.5), "the other sound goes on");
+    assert!(out.iter().all(|x| x.is_finite()));
+    assert!(!a.is_playing(bad) && a.is_playing(good));
+    assert_eq!(a.failures(), 1);
+
+    let bad = a.play(&Broken { good: 0, at_start: true });
+    render(&mut m, 0.05);
+    assert!(!a.is_playing(bad) && a.is_playing(good));
+    assert_eq!(a.failures(), 2);
+    // and the engine still takes new sounds
+    a.play(&dc(0.25, 1.0));
+    assert_eq!(last(&render(&mut m, 0.05)), (0.75, 0.75));
+}

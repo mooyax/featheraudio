@@ -455,6 +455,21 @@ mod scope_range_tests {
         }
     }
 
+    /// A broken length must not take the gigabytes it asks for.
+    #[cfg(feature = "xm")]
+    #[test]
+    fn an_xm_sample_is_no_longer_than_the_file() {
+        use super::xm::format;
+        let mut d = read("loop-end.xm");
+        let size = d.len();
+        // the header of the last sample: its data runs to the end of the file
+        let at = (0..size - 40).find(|&i| u32::from_le_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]) as usize == size - i - 40).unwrap();
+        d[at..at + 4].copy_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
+        let m = format::load(&d).unwrap();
+        let longest = m.instruments.iter().flatten().flat_map(|i| &i.samples).map(|s| s.data.len()).max().unwrap();
+        assert!(longest > 0 && longest <= size, "{longest} samples from a file of {size} bytes");
+    }
+
     #[cfg(feature = "it")]
     #[test]
     fn it_and_s3m_channels_past_the_song_are_silent() {

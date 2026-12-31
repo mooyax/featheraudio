@@ -87,27 +87,41 @@ const path = (uri: string) => (uri.startsWith("file://") ? decodeURIComponent(ur
 
 // ---- engine ----
 
-/** Starts the engine and its audio output. Safe to call more than once. */
 /**
- * iOS audio session category:
+ * How the sound sits with the phone and other apps (the iOS audio session category):
  * - "ambient" (default): mixes with other apps' sound (music, podcasts) and is silenced by
  *   the silent switch: what most games want
  * - "soloAmbient": iOS's own default (stops other apps' sound, follows the silent switch)
  * - "playback": plays even with the silent switch on (stops other apps' sound)
  * - "none": leave the session to the app or another module
+ *
+ * On Android it only says whether the ringer is followed: with "ambient" and "soloAmbient"
+ * nothing is heard while the phone is on silent or vibrate (the engine goes on unheard, so
+ * music is where it should be afterwards); "playback" and "none" play anyway.
  */
 export type AudioSessionCategory = "ambient" | "soloAmbient" | "playback" | "none";
 
 export type InitOptions = {
-  /** iOS only. Set again when the app comes back and after interruptions. */
+  /** Default "ambient". On iOS it is set again when the app comes back and after interruptions. */
   audioSession?: AudioSessionCategory;
   /**
    * Fade out (0.1 s) and pause the output when the app goes to the background, fade back in
    * (0.25 s) when it returns. Default true.
    */
   pauseInBackground?: boolean;
+  /**
+   * Stop the output after this many seconds without a sound, until the next one, to save
+   * power. Default 10; 0 = never.
+   */
+  idleSeconds?: number;
+  /**
+   * Android only: the size of the output buffer in milliseconds (at most 500). Larger rides
+   * out a busy phone, but sounds start later. Default 0: as small as the device allows.
+   */
+  bufferMs?: number;
 };
 
+/** Starts the engine and its audio output. Safe to call more than once. */
 export function init(options: InitOptions = {}): boolean {
   return N.init(options);
 }
@@ -121,6 +135,26 @@ export function time(): number {
 }
 export function sampleRate(): number {
   return N.sampleRate();
+}
+
+export type Status = {
+  /** what the output is doing: "away" in the background, "silenced" by the ringer (Android),
+   *  "idle" because nothing sounds, "stopped" if the system stopped it (iOS) */
+  output: "off" | "playing" | "away" | "silenced" | "idle" | "stopped";
+  /** Android only: the ringer is on silent or vibrate, and it is followed */
+  silenced?: boolean;
+  /** sounds playing now */
+  voices: number;
+  /** sounds given up because their file broke the player (they end in silence) */
+  failures: number;
+  sampleRate: number;
+  bufferFrames: number;
+  /** Android only: times the output ran dry (heard as crackle) */
+  underruns?: number;
+};
+/** The state of the output, for a diagnostics screen. */
+export function status(): Status {
+  return N.status();
 }
 
 // ---- sources ----
@@ -168,9 +202,9 @@ export const setMaxVoices = (n: number): void => N.setMaxVoices(n);
 export const stopAll = (): void => N.stopAll();
 export const setMasterVolume = (volume: number): void => N.setMasterVolume(volume);
 /**
- * Sets the iOS audio session category again (or changes it): call it after something else
- * may have changed it, such as an ad or a video player. Returns false if iOS refused.
- * Does nothing on Android.
+ * Sets the audio session category again (or changes it): call it after something else may
+ * have changed it, such as an ad or a video player. Returns false if iOS refused. On Android
+ * it checks the ringer again.
  */
 export const setAudioSession = (category?: AudioSessionCategory): boolean => N.setAudioSession(category ?? null);
 /** The master limiter (on by default) keeps loud mixes from clipping. */

@@ -5,15 +5,29 @@
 // writes them to the AudioTrack. Audio focus is left to the app, so it can share the output
 // with other audio modules.
 //
-// Going to the background: the sound fades out (0.1 s), then the AudioTrack and the render
-// thread pause (no battery spent on silence); back in the foreground it fades in (0.25 s).
-// The fade uses the master volume; setMasterVolume while away is applied on return.
+// The output is not always on. The render thread moves the AudioTrack between these states:
+//
+// - playing: blocks are rendered and written.
+// - away (the app is in the background): the sound fades out (0.1 s), then the track and the
+//   thread stop; back in the foreground it fades in (0.25 s).
+// - silenced (the phone's ringer is on silent or vibrate, and the audio session is one that
+//   follows it, as on iOS): the same fades, but the engine goes on unheard, a few wakeups a
+//   second, so music and sounds are where they should be when the ringer comes back.
+// - idle (nothing has sounded for a while): the track stops until the next sound, so a quiet
+//   game spends no battery on silence.
+//
+// The fades use the master volume; setMasterVolume while away or silenced is applied on return.
 package expo.modules.featheraudio
 
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
+import android.os.SystemClock
 import expo.modules.kotlin.exception.CodedException
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
@@ -40,9 +54,13 @@ class PlayOptions : Record {
 }
 
 class InitOptions : Record {
-  /** iOS only (the audio session category) */
+  /** "ambient" and "soloAmbient" follow the ringer (silent, vibrate); "playback" and "none" do not */
   @Field val audioSession: String = "ambient"
   @Field val pauseInBackground: Boolean = true
+  /** stop the output after this many seconds without a sound; 0: never */
+  @Field val idleSeconds: Double = 10.0
+  /** size of the output buffer; 0: as small as the device allows (about 20 ms or more) */
+  @Field val bufferMs: Int = 0
 }
 
 class FeatherAudioException(message: String) : CodedException(message)
@@ -57,8 +75,9 @@ class FeatherAudioModule : Module() {
   override fun definition() = ModuleDefinition {
     Name("FeatherAudio")
 
-    Function("init") { o: InitOptions? -> Engine.start(o ?: InitOptions()) }
-    Function("setAudioSession") { _: String? -> true }
+    Function("init") { o: InitOptions? -> Engine.start(o ?: InitOptions(), appContext.reactContext?.applicationContext) }
+    Function("setAudioSession") { category: String? -> Engine.setSession(category) }
+    Function("status") { Engine.status() }
 
     OnActivityEntersBackground { Engine.goAway() }
     OnActivityEntersForeground { Engine.comeBack() }
@@ -87,7 +106,7 @@ class FeatherAudioModule : Module() {
     Function("fadeVolume") { h: Double, to: Double, s: Double -> Native.fadeVolume(Engine.audio, u(h), to.toFloat(), s.toFloat()) }
     Function("setPan") { h: Double, v: Double -> Native.setPan(Engine.audio, u(h), v.toFloat()) }
     Function("setSpeed") { h: Double, v: Double -> Native.setSpeed(Engine.audio, u(h), v.toFloat()) }
-    Function("setPaused") { h: Double, v: Boolean -> Native.setPaused(Engine.audio, u(h), v) }
+    Function("setPaused") { h: Double, v: Boolean -> Native.setPaused(Engine.audio, u(h), v); if (!v) Engine.wake() }
     Function("setLooping") { h: Double, v: Boolean -> Native.setLooping(Engine.audio, u(h), v) }
     Function("setProtected") { h: Double, v: Boolean -> Native.setProtected(Engine.audio, u(h), v) }
     Function("isPlaying") { h: Double -> Native.isPlaying(Engine.audio, u(h)) }
@@ -100,7 +119,7 @@ class FeatherAudioModule : Module() {
     Function("createBus") { Native.createBus(Engine.audio) }
     Function("setBusVolume") { b: Int, v: Double -> Native.setBusVolume(Engine.audio, b, v.toFloat()) }
     Function("fadeBusVolume") { b: Int, to: Double, s: Double -> Native.fadeBusVolume(Engine.audio, b, to.toFloat(), s.toFloat()) }
-    Function("setBusPaused") { b: Int, v: Boolean -> Native.setBusPaused(Engine.audio, b, v) }
+    Function("setBusPaused") { b: Int, v: Boolean -> Native.setBusPaused(Engine.audio, b, v); if (!v) Engine.wake() }
     Function("stopBus") { b: Int -> Native.stopBus(Engine.audio, b) }
 
     Function("setFilter") { t: Double, slot: Int, kind: Int, cutoff: Double, q: Double ->
@@ -138,28 +157,48 @@ internal object Engine {
     private set
   private val sources = HashMap<Int, Long>()
   private var nextSource = 1
-  private var track: AudioTrack? = null
-  private var thread: Thread? = null
-  @Volatile private var running = false
-  @Volatile private var paused = false
-  private val pauseLock = Object()
+  private val main = android.os.Handler(android.os.Looper.getMainLooper())
+
+  // ---- what the app and the phone want (guarded by this) ----
+  private var context: Context? = null
+  private var ringer: BroadcastReceiver? = null
+  private var session = "ambient"
   private var pauseInBackground = true
   private var master = 1f
   private var away = false
-  private var awayToken = 0
-  private val main = android.os.Handler(android.os.Looper.getMainLooper())
+  private var silenced = false
+  /** away or silenced: the master volume is held at 0 */
+  private var held = false
+  /** changes whenever held does, so a stop scheduled earlier can tell it is stale */
+  private var heldToken = 0
+
+  // ---- what the render thread does (guarded by out) ----
+  private val out = Object()
+  private var track: AudioTrack? = null
+  private var thread: Thread? = null
+  private var running = false
+  /** away, faded out: the engine stands still */
+  private var stopped = false
+  /** silenced, faded out: the engine goes on unheard */
+  private var hushed = false
+  /** changes when a sound may have started, so the thread does not go idle just then */
+  private var wakes = 0
+  /** for status() */
+  @Volatile private var state = "off"
 
   private const val FADE_OUT = 0.1f
   private const val FADE_IN = 0.25f
+  private const val FRAMES = 256
 
-  @Synchronized fun start(o: InitOptions): Boolean {
+  @Synchronized fun start(o: InitOptions, ctx: Context?): Boolean {
     if (audio != 0L) return true
     pauseInBackground = o.pauseInBackground
+    session = o.audioSession
+    context = ctx
     val rate = AudioTrack.getNativeOutputSampleRate(AudioManager.STREAM_MUSIC).takeIf { it > 0 } ?: 48000
-    val a = Native.create(rate)
-    if (a == 0L) return false
     val minBytes = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_FLOAT)
-    val frames = 256
+    // small buffer for low latency, but never below what the device needs
+    val bytes = maxOf(minBytes, FRAMES * 8 * 4, rate / 1000 * o.bufferMs.coerceIn(0, 500) * 8)
     val t = AudioTrack.Builder()
       .setAudioAttributes(AudioAttributes.Builder()
         .setUsage(AudioAttributes.USAGE_GAME)
@@ -170,85 +209,224 @@ internal object Engine {
         .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
         .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
         .build())
-      // small buffer for low latency, but never below what the device needs
-      .setBufferSizeInBytes(maxOf(minBytes, frames * 8 * 4))
+      .setBufferSizeInBytes(bytes)
       .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
       .setTransferMode(AudioTrack.MODE_STREAM)
       .build()
-    t.play()
+    val a = Native.create(rate)
+    if (a == 0L) { t.release(); return false }
     audio = a
-    track = t
-    running = true
-    thread = Thread({
-      android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
-      val buf = FloatArray(frames * 2)
-      while (running) {
-        if (paused) {
-          synchronized(pauseLock) { while (paused && running) pauseLock.wait() }
-          continue
-        }
-        Native.render(a, buf, frames)
-        t.write(buf, 0, frames * 2, AudioTrack.WRITE_BLOCKING)
-      }
-    }, "featheraudio").apply { start() }
+    master = 1f
+    away = false
+    silenced = ringerOff()
+    held = silenced
+    if (held) Native.setMasterVolume(a, 0f)
+    val idleFrames = if (o.idleSeconds > 0) (o.idleSeconds * rate).toLong() else Long.MAX_VALUE
+    synchronized(out) {
+      track = t
+      running = true
+      stopped = false
+      hushed = silenced
+      thread = Thread({ run(a, t, rate, idleFrames) }, "featheraudio").apply { start() }
+    }
+    watchRinger()
     return true
   }
 
-  @Synchronized fun setMaster(v: Float) {
-    master = v
-    if (!away) Native.setMasterVolume(audio, v)
+  private enum class Next { PLAY, STOP, HUSH, IDLE, QUIT }
+
+  /** The render thread. Only it starts and pauses the track, so it is never left waiting in a
+   *  write to a paused one. */
+  private fun run(a: Long, t: AudioTrack, rate: Int, idleAfter: Long) {
+    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
+    val buf = FloatArray(FRAMES * 2)
+    var on = false
+    var quiet = 0L
+    var idle = false
+    var clock = SystemClock.elapsedRealtime()
+    var seen = 0
+    while (true) {
+      val next = synchronized(out) {
+        if (wakes != seen) { seen = wakes; idle = false; quiet = 0 }
+        when {
+          !running -> Next.QUIT
+          stopped -> Next.STOP
+          hushed -> Next.HUSH
+          idle -> Next.IDLE
+          else -> Next.PLAY
+        }
+      }
+      if (next == Next.QUIT) break
+      if (on != (next == Next.PLAY)) {
+        on = !on
+        try { if (on) t.play() else t.pause() } catch (_: Exception) {}
+      }
+      when (next) {
+        Next.PLAY -> {
+          state = "playing"
+          Native.render(a, buf, FRAMES)
+          if (t.write(buf, 0, FRAMES * 2, AudioTrack.WRITE_BLOCKING) < 0) {
+            // the output is gone for the moment (the device was unplugged, the audio service
+            // restarted): do not spin
+            synchronized(out) { if (running) out.wait(20) }
+          }
+          quiet = if (Native.isIdle(a)) quiet + FRAMES else 0
+          idle = quiet >= idleAfter
+        }
+        Next.STOP -> {
+          state = "away"
+          synchronized(out) { while (running && stopped) out.wait() }
+        }
+        Next.HUSH -> {
+          state = "silenced"
+          if (clock == 0L) clock = SystemClock.elapsedRealtime()
+          synchronized(out) { if (running && hushed && !stopped) out.wait(if (Native.isIdle(a)) 1000 else 100) }
+          // as much as has passed, so everything ends when it would have
+          val now = SystemClock.elapsedRealtime()
+          var left = minOf(now - clock, 1000L) * rate / 1000
+          clock = now
+          while (left > 0) { Native.render(a, buf, FRAMES); left -= FRAMES }
+          quiet = 0
+        }
+        Next.IDLE -> {
+          state = "idle"
+          synchronized(out) { if (running && !stopped && !hushed && wakes == seen) out.wait(500) }
+          // takes the commands sent meanwhile (they must not pile up), and notices a sound
+          Native.render(a, buf, 0)
+          if (!Native.isIdle(a)) { idle = false; quiet = 0 }
+        }
+        Next.QUIT -> {}
+      }
+      if (next != Next.HUSH) clock = 0L
+    }
+    state = "off"
   }
 
-  /** Fades out, then pauses the output (once the fade is done). */
+  /** A sound may have started: the output comes back at once if it was idle. */
+  fun wake() {
+    synchronized(out) { wakes++; out.notifyAll() }
+  }
+
+  // ---- the ringer ----
+
+  private fun ringerOff(): Boolean {
+    if (session != "ambient" && session != "soloAmbient") return false
+    val m = context?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
+    return m.ringerMode != AudioManager.RINGER_MODE_NORMAL
+  }
+
+  private fun watchRinger() {
+    val c = context ?: return
+    if (ringer != null) return
+    val r = object : BroadcastReceiver() {
+      override fun onReceive(context: Context, intent: Intent) { checkRinger() }
+    }
+    try {
+      c.registerReceiver(r, IntentFilter(AudioManager.RINGER_MODE_CHANGED_ACTION))
+      ringer = r
+    } catch (_: Exception) {
+      // still checked whenever the app comes back to the foreground
+    }
+  }
+
+  @Synchronized private fun checkRinger() {
+    if (audio == 0L) return
+    silenced = ringerOff()
+    apply()
+  }
+
+  /** The iOS category names; here they only say whether the ringer is followed. */
+  @Synchronized fun setSession(category: String?): Boolean {
+    if (category != null) session = category
+    checkRinger()
+    return true
+  }
+
+  // ---- fading out and back in ----
+
+  @Synchronized fun setMaster(v: Float) {
+    master = v
+    if (!held) Native.setMasterVolume(audio, v)
+  }
+
   @Synchronized fun goAway() {
     if (audio == 0L || !pauseInBackground || away) return
     away = true
-    val token = ++awayToken
-    Native.fadeMasterVolume(audio, 0f, FADE_OUT)
-    main.postDelayed({
-      synchronized(this) {
-        if (away && awayToken == token && track != null) {
-          paused = true
-          try { track?.pause() } catch (_: Exception) {}
-        }
-      }
-    }, ((FADE_OUT + 0.05f) * 1000).toLong())
+    apply()
   }
 
   @Synchronized fun comeBack() {
-    if (audio == 0L || !away) return
+    if (audio == 0L) return
     away = false
-    awayToken++
-    if (paused) {
-      try { track?.play() } catch (_: Exception) {}
-      synchronized(pauseLock) { paused = false; pauseLock.notifyAll() }
+    silenced = ringerOff()
+    apply()
+  }
+
+  /** Brings the output in line with away and silenced. */
+  private fun apply() {
+    val hold = away || silenced
+    if (hold == held) {
+      // already faded out (or in): only which way it is held may have changed
+      if (hold && synchronized(out) { stopped || hushed }) settle()
+      return
     }
-    Native.fadeMasterVolume(audio, master, FADE_IN)
+    held = hold
+    val token = ++heldToken
+    if (hold) {
+      Native.fadeMasterVolume(audio, 0f, FADE_OUT)
+      main.postDelayed({
+        synchronized(this) { if (audio != 0L && held && heldToken == token) settle() }
+      }, ((FADE_OUT + 0.05f) * 1000).toLong())
+    } else {
+      settle()
+      Native.fadeMasterVolume(audio, master, FADE_IN)
+    }
+  }
+
+  private fun settle() {
+    synchronized(out) {
+      stopped = held && away
+      hushed = held && !away
+      wakes++
+      out.notifyAll()
+    }
   }
 
   /** Fades to silence (if playing), then stops the output. */
   @Synchronized fun shutdown() {
-    if (audio != 0L && running && !paused && !away) {
+    if (audio == 0L) return
+    if (!held && state == "playing") {
       Native.fadeMasterVolume(audio, 0f, 0.03f)
       Thread.sleep(50)
     }
-    away = false
-    master = 1f
-    awayToken++
-    running = false
-    if (paused) {
-      // the render thread may be blocked writing to the paused track: let it drain
-      try { track?.play() } catch (_: Exception) {}
-      synchronized(pauseLock) { paused = false; pauseLock.notifyAll() }
+    heldToken++
+    ringer?.let { try { context?.unregisterReceiver(it) } catch (_: Exception) {} }
+    ringer = null
+    val th = synchronized(out) { running = false; out.notifyAll(); thread }
+    th?.join(1000)
+    synchronized(out) {
+      thread = null
+      track?.let { try { it.stop() } catch (_: Exception) {}; it.release() }
+      track = null
     }
-    thread?.join(500)
-    thread = null
-    track?.let { try { it.stop() } catch (_: Exception) {}; it.release() }
-    track = null
     sources.values.forEach { Native.sourceDestroy(it) }
     sources.clear()
-    if (audio != 0L) Native.destroy(audio)
+    Native.destroy(audio)
     audio = 0L
+  }
+
+  /** For a diagnostics screen. */
+  @Synchronized fun status(): Map<String, Any?> = synchronized(out) {
+    val t = track
+    mapOf(
+      "output" to state,
+      "silenced" to silenced,
+      "voices" to (if (audio != 0L) Native.activeVoices(audio) else 0),
+      "failures" to (if (audio != 0L) Native.failures(audio) else 0),
+      "sampleRate" to (t?.sampleRate ?: 0),
+      "bufferFrames" to (t?.bufferSizeInFrames ?: 0),
+      "underruns" to (t?.underrunCount ?: 0)
+    )
   }
 
   @Synchronized fun addSource(s: Long): Int {
@@ -274,10 +452,12 @@ internal object Engine {
         o.minDistance.toFloat(), o.maxDistance.toFloat(), o.rolloff.toFloat(), o.doppler.toFloat()
       )
     } else null
-    return Native.play(
+    val h = Native.play(
       audio, s, clocked, o.volume.toFloat(), o.pan.toFloat(), o.speed.toFloat(),
       o.loop, o.paused, o.protect, o.bus, o.delay.toFloat(), spatial, o.attenuation
     )
+    if (!o.paused) wake()
+    return h
   }
 }
 
@@ -288,6 +468,8 @@ internal object Native {
   @JvmStatic external fun create(rate: Int): Long
   @JvmStatic external fun destroy(a: Long)
   @JvmStatic external fun render(a: Long, out: FloatArray, frames: Int)
+  @JvmStatic external fun isIdle(a: Long): Boolean
+  @JvmStatic external fun failures(a: Long): Int
   @JvmStatic external fun time(a: Long): Double
   @JvmStatic external fun sampleRate(a: Long): Int
   @JvmStatic external fun lastError(): String

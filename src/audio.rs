@@ -4,12 +4,22 @@ use crate::effects::{Effect, EffectTarget};
 use crate::mixer::{
     BusCmd, Clock, Command, EffectAt, EffectCmd, Ended, ListenerCmd, Mixer, VoiceCmd, MAX_BUSES,
 };
-use crate::source::Source;
+use crate::source::{Instance, Source};
 use crate::spatial::Spatial;
 use std::collections::HashSet;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+
+/// Stands in for a sound whose source panicked while starting: ends at once.
+struct Nothing;
+
+impl Instance for Nothing {
+    fn render(&mut self, _out: &mut [f32]) -> usize {
+        0
+    }
+}
 
 /// Identifies one playing sound. Stays valid after the sound ends (calls on it then do
 /// nothing), and is never reused.
@@ -232,7 +242,11 @@ impl Audio {
         extra_delay: u64,
     ) -> Handle {
         // the instance is created (and allocated) here, on the game side
-        let instance = source.instance(self.rate);
+        let instance = catch_unwind(AssertUnwindSafe(|| source.instance(self.rate)))
+            .unwrap_or_else(|_| {
+                self.clock.failures.fetch_add(1, Ordering::Relaxed);
+                Box::new(Nothing)
+            });
         f.collect();
         f.next_handle = f.next_handle.wrapping_add(1).max(1);
         let handle = Handle(f.next_handle);
@@ -337,6 +351,20 @@ impl Audio {
         let mut f = self.front();
         f.collect();
         f.alive.len()
+    }
+
+    /// True if nothing was sounding when the mixer last ran, and no echo or reverb was still
+    /// ringing: the output can be stopped to save power. Keep calling [`Mixer::render`] now
+    /// and then (an empty buffer is enough): it takes the commands sent meanwhile, and this
+    /// becomes false as soon as a sound has started.
+    pub fn is_idle(&self) -> bool {
+        self.clock.idle.load(Ordering::Acquire)
+    }
+
+    /// Sounds given up because their source panicked while playing (they end in silence). Only
+    /// counted in builds with `panic = "unwind"`.
+    pub fn failures(&self) -> u32 {
+        self.clock.failures.load(Ordering::Relaxed)
     }
 
     /// How many sounds may play at once (default 32, at most 256). When a new sound starts and

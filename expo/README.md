@@ -102,6 +102,9 @@ Android keeps assets as resources named without their extension: two assets that
 ## Notes
 
 - iOS audio session: `init` sets the category, `ambient` by default (mixes with other apps' music and follows the silent switch, which is what most games want). It sets it again when the app comes back to the foreground and after an interruption (a call, Siri), because ad SDKs and video players often change it. After showing an ad, call `FA.setAudioSession()` to be sure. `init({ audioSession: "playback" })` keeps playing with the silent switch on; `"none"` leaves the session to the app.
+- Silent mode: on Android too, nothing is heard while the phone is on silent or vibrate, unless `audioSession` is `"playback"` or `"none"`. The sound fades out and back in when the ringer changes, and the engine goes on unheard meanwhile, so music is where it should be.
+- Idle: after 10 seconds without a sound the output stops until the next sound, so a quiet game spends no battery on silence. `init({ idleSeconds: 0 })` keeps it on.
+- A broken file cannot take the app down: if a sound file makes the player fail, `load` throws, or the sound ends in silence; `status().failures` counts them.
 - Background: the sound fades out (0.1 s) before the output pauses, and fades back in (0.25 s) when the app returns, so there is no pop. On Android the AudioTrack and the render thread pause too, so no battery goes on silence. `init({ pauseInBackground: false })` turns this off. The fade uses the master volume: `setMasterVolume` called while away takes effect on return. `shutdown` also fades out briefly first.
 - Audio focus (Android) is left to the app.
 - `FA.setLimiter(false)` turns off the master limiter (on by default).

@@ -282,7 +282,7 @@ fn load_sample(d: &[u8], o: usize, signed: bool, is_st3: bool) -> Sample {
             let bytes = (len + 1) / 2;
             let src = &d[(off + 16).min(d.len())..(off + 16 + bytes).min(d.len())];
             let mut v: i8 = 0;
-            let mut out = Vec::with_capacity(len);
+            let mut out = Vec::with_capacity(len.min(src.len() * 2));
             for &b in src {
                 for nib in [b & 0x0F, b >> 4] {
                     if out.len() < len {

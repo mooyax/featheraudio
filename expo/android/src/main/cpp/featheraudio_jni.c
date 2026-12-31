@@ -24,6 +24,8 @@ JNIEXPORT void JNICALL FN(render)(JNIEnv *env, jclass c, jlong a, jfloatArray ou
   fa_audio_render(A(a), buf, (uint32_t)frames);
   (*env)->ReleasePrimitiveArrayCritical(env, out, buf, 0);
 }
+JNIEXPORT jboolean JNICALL FN(isIdle)(JNIEnv *env, jclass c, jlong a) { (void)env; (void)c; return fa_is_idle(A(a)) ? JNI_TRUE : JNI_FALSE; }
+JNIEXPORT jint JNICALL FN(failures)(JNIEnv *env, jclass c, jlong a) { (void)env; (void)c; return (jint)fa_failures(A(a)); }
 JNIEXPORT jdouble JNICALL FN(time)(JNIEnv *env, jclass c, jlong a) { (void)env; (void)c; return fa_time(A(a)); }
 JNIEXPORT jint JNICALL FN(sampleRate)(JNIEnv *env, jclass c, jlong a) { (void)env; (void)c; return (jint)fa_audio_sample_rate(A(a)); }
 JNIEXPORT jstring JNICALL FN(lastError)(JNIEnv *env, jclass c) { (void)c; return (*env)->NewStringUTF(env, fa_last_error()); }

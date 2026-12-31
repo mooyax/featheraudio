@@ -83,6 +83,14 @@ uint32_t fa_audio_sample_rate(const FaAudio *audio);
 int32_t fa_audio_render(const FaAudio *audio, float *out, uint32_t frames);
 /* Seconds of audio rendered so far (the engine's clock). */
 double fa_time(const FaAudio *audio);
+/* 1 if nothing was sounding at the last fa_audio_render and no echo or reverb was ringing:
+   the output may stop to save power. Keep calling fa_audio_render now and then (0 frames are
+   enough): it takes the commands sent meanwhile, and this turns 0 once a sound has started. */
+int32_t fa_is_idle(const FaAudio *audio);
+/* Sounds given up because their source panicked, e.g. a broken module (they end in silence).
+   Only in builds with panic = "unwind" (expo/build-mobile makes them so); otherwise a panic
+   ends the program. */
+uint32_t fa_failures(const FaAudio *audio);
 
 /* ---------- sources ---------- */
 

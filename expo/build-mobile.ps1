@@ -35,6 +35,9 @@ rustup target add @($android.Keys + $ios.Keys)
 if ($LASTEXITCODE -ne 0) { throw 'rustup target add failed' }
 
 $env:IPHONEOS_DEPLOYMENT_TARGET = '15.1'
+# "unwind", not capi's own "abort": a panic (a broken sound file) must end that sound, not the
+# app. See fa_failures in featheraudio.h.
+$env:CARGO_PROFILE_RELEASE_PANIC = 'unwind'
 $extra = @()
 if ($Features -ne '') { $extra += @('--no-default-features', '--features', $Features) }
 
@@ -69,6 +72,11 @@ foreach ($t in $ios.Keys) {
   New-Item -ItemType Directory -Force -Path $dst | Out-Null
   Copy-Item (Join-Path $targetDir "$t\release\libfeatheraudio.a") (Join-Path $dst 'libfeatheraudio_core.a') -Force
 }
+# so that another Rust library can live in the same app (see the file)
+$own = Join-Path $targetDir 'own-symbols.exe'
+rustc --edition 2021 -O -o $own (Join-Path $here 'own-symbols.rs')
+if ($LASTEXITCODE -ne 0) { throw 'rustc own-symbols.rs failed' }
+foreach ($id in $ios.Values) { & $own (Join-Path $xcf "$id\libfeatheraudio_core.a"); if ($LASTEXITCODE -ne 0) { throw 'own-symbols failed' } }
 $plist = @'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

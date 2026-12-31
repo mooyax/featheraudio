@@ -53,8 +53,10 @@ int main(int argc, char **argv) {
     CHECK(h != 0 && fa_is_playing(a, h));
     render(a, 0.05f);
     CHECK(buf[0] == 0.5f && last_l(0.05f) == 0.5f);
+    CHECK(!fa_is_idle(a));
     render(a, 0.1f);
     CHECK(last_l(0.1f) == 0.0f && !fa_is_playing(a, h) && fa_active_voices(a) == 0);
+    CHECK(fa_is_idle(a) && fa_failures(a) == 0);
 
     /* options, buses, pan */
     int32_t bus = fa_create_bus(a);
