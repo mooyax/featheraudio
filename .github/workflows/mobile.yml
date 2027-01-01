@@ -24,7 +24,7 @@ on:
         description: "runner image for iOS"
         default: "macos-26"
       second:
-        description: "1: with a second Rust module in the iOS app (modplay-rs), and a build for real iPhones"
+        description: "1: with a second Rust module in the iOS app (modplay-rs)"
         default: ""
 
 env:
@@ -145,7 +145,6 @@ jobs:
           npx expo prebuild -p ios
           grep -E "FeatherAudio|AHTracker" ios/Podfile.lock | head
       - name: Build for real iPhones (unsigned)
-        if: inputs.second
         working-directory: expo/example/ios
         run: |
           ws=$(ls -d *.xcworkspace | head -1); scheme=${ws%.xcworkspace}
