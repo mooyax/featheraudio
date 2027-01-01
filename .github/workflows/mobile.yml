@@ -17,12 +17,16 @@ on:
       small:
         description: "1: the small libraries (FA_SMALL, as games keep them in git)"
         default: ""
+      only:
+        description: "android or ios: only that one"
+        default: ""
 
 env:
   FA_SMALL: ${{ inputs.small }}
 
 jobs:
   android:
+    if: inputs.only != 'ios'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -76,12 +80,10 @@ jobs:
             sleep 35
             adb logcat -d > logcat.txt; grep -E "FEATHERAUDIO|featheraudio|AndroidRuntime|FATAL" logcat.txt | head -60
             grep -q "FEATHERAUDIO_SELFTEST PASS" logcat.txt
-            adb logcat -c; adb shell cmd audio set-ringer-mode VIBRATE; sleep 3; adb logcat -d > ring1.txt; grep FEATHERAUDIO_OUTPUT ring1.txt
-            grep -q "FEATHERAUDIO_OUTPUT silenced silenced=true" ring1.txt
-            adb logcat -c; adb shell cmd audio set-ringer-mode NORMAL; sleep 3; adb logcat -d > ring2.txt; grep FEATHERAUDIO_OUTPUT ring2.txt
-            grep -q "silenced=false" ring2.txt
+            expo/example/ringer-check.sh
 
   ios:
+    if: inputs.only != 'android'
     runs-on: macos-15
     timeout-minutes: 60
     steps:
