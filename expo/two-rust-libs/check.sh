@@ -5,9 +5,10 @@ set -e
 here=$(cd "$(dirname "$0")" && pwd)
 out=$(mktemp -d)
 cd "$out"
+# (one object each, with the standard library in it, like the real ones)
 for n in one two; do
   sed "s/NAME/$n/" "$here/lib.rs" > "$n.rs"
-  rustc --edition 2021 -O -C panic=unwind --crate-type staticlib --target aarch64-apple-darwin -o "lib$n.a" "$n.rs"
+  rustc --edition 2021 -O -C panic=unwind -C lto=fat -C codegen-units=1 --crate-type staticlib --target aarch64-apple-darwin -o "lib$n.a" "$n.rs"
 done
 rustc --edition 2021 -O -o own-symbols "$here/../own-symbols.rs"
 xcrun clang++ -c -O2 "$here/cxx.cpp" -o cxx.o
