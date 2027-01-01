@@ -20,6 +20,9 @@ on:
       only:
         description: "android or ios: only that one"
         default: ""
+      second:
+        description: "1: with a second Rust module in the iOS app (modplay-rs), and a build for real iPhones"
+        default: ""
 
 env:
   FA_SMALL: ${{ inputs.small }}
@@ -84,7 +87,7 @@ jobs:
 
   ios:
     if: inputs.only != 'android'
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -102,14 +105,59 @@ jobs:
           ls -d /Applications/Xcode*.app
           sudo xcode-select -s "$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)"
           xcodebuild -version
+      - name: Two Rust libraries in one binary
+        run: |
+          rustup target add aarch64-apple-darwin
+          expo/two-rust-libs/check.sh
       - name: Static libraries
         run: FA_TARGETS=ios expo/build-mobile.sh
+      - uses: actions/checkout@v4
+        if: inputs.second
+        with:
+          repository: mooyax/modplay-rs
+          ref: 5cbfd4f2b90931a69342e2129b145ee12a7f2fc5
+          path: modplay-rs
+      - name: The second Rust module
+        if: inputs.second
+        # mobile/build-mobile.ps1 -NoMod of that repository, for iOS only
+        run: |
+          rustup component add rust-src
+          export PT2_NO_OPENMPT=1 IPHONEOS_DEPLOYMENT_TARGET=15.1 RUSTC_BOOTSTRAP=1 RUSTFLAGS="-Zfmt-debug=none -Zlocation-detail=none"
+          to=expo/example/modules/tracker
+          mkdir -p expo/example/modules
+          cp -R modplay-rs/mobile/tracker $to
+          for p in aarch64-apple-ios:ios-arm64 aarch64-apple-ios-sim:ios-arm64-simulator; do
+            cargo build --release --locked --manifest-path modplay-rs/mobile/ahmod/Cargo.toml --target ${p%%:*} --no-default-features \
+              -Zbuild-std=std,panic_unwind -Zbuild-std-features=panic-unwind
+            mkdir -p $to/ios/AHMod.xcframework/${p#*:}
+            cp modplay-rs/mobile/ahmod/target/${p%%:*}/release/libahmod.a $to/ios/AHMod.xcframework/${p#*:}/
+          done
+          sed 's/libfeatheraudio_core/libahmod/' expo/ios/FeatherAudioCore.xcframework/Info.plist > $to/ios/AHMod.xcframework/Info.plist
+          nm -m $to/ios/AHMod.xcframework/ios-arm64/libahmod.a expo/ios/FeatherAudioCore.xcframework/ios-arm64/libfeatheraudio_core.a 2>/dev/null | grep "rust_eh_personality"
       - name: Test app
         working-directory: expo/example
         run: |
           ./setup.sh
           npm install --no-audit --no-fund
           npx expo prebuild -p ios
+          grep -E "FeatherAudio|AHTracker" ios/Podfile.lock | head
+      - name: Build for real iPhones (unsigned)
+        if: inputs.second
+        working-directory: expo/example/ios
+        run: |
+          ws=$(ls -d *.xcworkspace | head -1); scheme=${ws%.xcworkspace}
+          set +e
+          xcodebuild -workspace "$ws" -scheme "$scheme" -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' -derivedDataPath build-device \
+            CODE_SIGNING_ALLOWED=NO build > xcodebuild-device.log 2>&1
+          r=$?
+          grep -nE "error|Error|personality|duplicate symbol|FAILED" xcodebuild-device.log | grep -v "note:" | head -40
+          tail -5 xcodebuild-device.log
+          [ $r = 0 ] || exit $r
+          app=$(ls -d build-device/Build/Products/Release-iphoneos/*.app | head -1); bin="$app/$(basename "$app" .app)"
+          nm -m "$bin" | grep -iE "personality" | sort | uniq
+          xcrun dyld_info -imports "$bin" | grep -i personality || true
+          nm -gU "$bin" | grep -ciE "openmpt_module|fa_" || true
       - name: Build for the simulator
         working-directory: expo/example/ios
         run: |
