@@ -22,9 +22,9 @@ grep -E "duplicate|personality" err.txt | head -3
 
 echo "== a name of its own for the personality routine: must not link either"
 # (same length, everywhere in the file: what own-symbols.rs did before)
-LC_ALL=C sed 's/_rust_eh_personality/_feat_eh_personality/g' libtwo.a > libnamed.a
+LC_ALL=C sed 's/_rust_eh_personality/_feat_eh_personality/g; s/EMPTY_PANIC/FEATH_PANIC/g' libtwo.a > libnamed.a
 if link libone.a libnamed.a 2> err.txt; then echo "linked: this check proves nothing"; exit 1; fi
-grep -A6 "personality" err.txt | head -8
+grep "Too many personality routines" err.txt || { cat err.txt; exit 1; }
 
 echo "== weak"
 ./own-symbols libtwo.a
