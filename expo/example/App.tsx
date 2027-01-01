@@ -67,7 +67,7 @@ export default function App() {
         setStatus(`FAIL: ${why}`);
       };
       try {
-        if (!FA.init({ audioSession: "ambient" })) return fail("init() returned false");
+        if (!FA.init({ audioSession: "ambient", idleSeconds: 2 })) return fail("init() returned false");
         if (!FA.setAudioSession()) return fail("setAudioSession() returned false");
         log(`engine started, ${FA.sampleRate()} Hz`);
         bus.current = { music: FA.createBus(), sfx: FA.createBus() };
@@ -99,6 +99,22 @@ export default function App() {
         log(`clock ${t0.toFixed(2)} → ${t1.toFixed(2)} s, voices ${voices}`);
         if (!(t1 - t0 > 1.0)) return fail(`the engine clock did not move (${(t1 - t0).toFixed(2)} s): no audio output`);
         if (voices < 4) return fail(`only ${voices} of 4 sounds playing`);
+        // nothing sounds now: the output stops, and the next sound starts it again
+        await sleep(4500);
+        const quiet = FA.status();
+        if (quiet.output !== "idle") return fail(`the output did not stop on silence: ${JSON.stringify(quiet)}`);
+        const again = FA.play(src.current.engine!, { volume: 0.2, loop: true });
+        await sleep(700);
+        const loud = FA.status();
+        FA.stop(again);
+        if (loud.output !== "playing") return fail(`a sound did not start the output again: ${JSON.stringify(loud)}`);
+        // for the CI, which changes the ringer after this
+        let was = "";
+        setInterval(() => {
+          const s = FA.status();
+          const is = `${s.output} silenced=${s.silenced ?? "-"}`;
+          if (is !== was) console.log(`FEATHERAUDIO_OUTPUT ${(was = is)}`);
+        }, 300);
         log(`FEATHERAUDIO_SELFTEST PASS rate=${FA.sampleRate()} clock=${(t1 - t0).toFixed(2)}`);
         setStatus("PASS: the engine runs and plays");
         setReady(true);

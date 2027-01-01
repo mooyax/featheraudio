@@ -13,6 +13,13 @@ on:
       - "Cargo.toml"
       - ".github/workflows/mobile.yml"
   workflow_dispatch:
+    inputs:
+      small:
+        description: "1: the small libraries (FA_SMALL, as games keep them in git)"
+        default: ""
+
+env:
+  FA_SMALL: ${{ inputs.small }}
 
 jobs:
   android:
@@ -66,9 +73,13 @@ jobs:
             adb install -r expo/example/android/app/build/outputs/apk/release/app-release.apk
             adb logcat -c
             adb shell am start -n com.mooyax.featheraudio.example/.MainActivity
-            sleep 25
+            sleep 35
             adb logcat -d > logcat.txt; grep -E "FEATHERAUDIO|featheraudio|AndroidRuntime|FATAL" logcat.txt | head -60
             grep -q "FEATHERAUDIO_SELFTEST PASS" logcat.txt
+            adb logcat -c; adb shell cmd audio set-ringer-mode VIBRATE; sleep 3; adb logcat -d > ring1.txt; grep FEATHERAUDIO_OUTPUT ring1.txt
+            grep -q "FEATHERAUDIO_OUTPUT silenced silenced=true" ring1.txt
+            adb logcat -c; adb shell cmd audio set-ringer-mode NORMAL; sleep 3; adb logcat -d > ring2.txt; grep FEATHERAUDIO_OUTPUT ring2.txt
+            grep -q "silenced=false" ring2.txt
 
   ios:
     runs-on: macos-15
