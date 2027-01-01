@@ -20,6 +20,9 @@ on:
       only:
         description: "android or ios: only that one"
         default: ""
+      mac:
+        description: "runner image for iOS"
+        default: "macos-26"
       second:
         description: "1: with a second Rust module in the iOS app (modplay-rs), and a build for real iPhones"
         default: ""
@@ -87,7 +90,7 @@ jobs:
 
   ios:
     if: inputs.only != 'android'
-    runs-on: macos-26
+    runs-on: ${{ inputs.mac || 'macos-26' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
